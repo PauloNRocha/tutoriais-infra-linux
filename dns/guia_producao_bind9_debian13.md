@@ -1,7 +1,7 @@
 # Guia de Produção: BIND9 no Debian 13 com Primary/Secondary, TSIG, DNSSEC e Fail2Ban
 
 *Criado em: 08 de janeiro de 2026*  
-*Última atualização em: 16 de junho de 2026*
+*Última atualização em: 03 de setembro de 2026*
 
 Servidor DNS autoritativo é um daqueles serviços em que detalhe pequeno vira problema grande muito rápido. Aqui deixo o caminho que adotei no **Debian 13 (Trixie)** para subir **BIND9** com dois servidores, transferência autenticada por **TSIG**, assinatura automática com **DNSSEC** e proteção básica com **nftables** e **Fail2Ban**.
 
@@ -11,7 +11,7 @@ Ele combina as seguintes características e boas práticas:
 
 -   **Segurança de protocolo**: Transferência de zona com **TSIG** (mais robusto que confiar apenas em IPs).
 -   **Segurança ativa**: Logs detalhados e **Fail2Ban** para bloqueio automático de abusos.
--   **DNSSEC moderno**: Configuração de `dnssec-policy` (KASP) com rotação automática de chaves.
+-   **DNSSEC moderno**: Configuração de `dnssec-policy` (KASP) para geração, publicação e gerenciamento automático das chaves e assinaturas DNSSEC.
 -   **Boas práticas Debian**: Organização de arquivos, validação e técnicas avançadas de troubleshooting.
 
 > **Convenção de nomes:** a documentação atual do BIND usa `Primary` e `Secondary`. Nos exemplos de configuração, uso `type primary;`, `type secondary;` e `primaries { ... };`. Se você encontrar material antigo com `master`, `slave` ou `masters`, a equivalência é direta, mas a nomenclatura nova fica mais alinhada com a documentação atual.
@@ -1236,6 +1236,199 @@ Campos:
    - se o reverso é delegado pelo seu provedor/ISP/RIR, publique o DS no painel deles (se suportarem).
 3. Valide com a ferramenta de **Verificação de DS** do Registro.br (domínio) e/ou com validadores como DNSViz.
 
+> Publicar o DS no pai não encerra sozinho a coordenação interna do KASP. Depois da publicação, siga o passo 11.9 para confirmar externamente o DS e acompanhar o estado até `ds: omnipresent`.
+
+### 11.9) DNSSEC: confirmar o DS publicado e sincronizar o estado do KASP
+
+Quando o DS é publicado manualmente no pai, existem duas situações diferentes:
+
+1. o DS já existe e pode ser validado externamente;
+2. o KASP ainda precisa registrar quando essa publicação foi confirmada.
+
+Por isso, é possível que a cadeia DNSSEC já esteja funcionando e o comando abaixo ainda mostre:
+
+```text
+ds:             rumoured
+```
+
+O fluxo correto é:
+
+```text
+DS publicado e validando externamente
+        ↓
+rndc dnssec -status
+        ↓
+ds: rumoured
+        ↓
+rndc dnssec -checkds -key KEYTAG published ZONA
+        ↓
+aguardar TTL e margem de propagação calculados pelo KASP
+        ↓
+ds: omnipresent
+```
+
+#### 11.9.1) Conferir o estado local da zona
+
+No Primary:
+
+```bash
+sudo rndc dnssec -status exemplo.com.br
+```
+
+Identifique a chave que atua como KSK ou CSK e anote o Key Tag mostrado na linha `key:`. Antes de confirmar o DS, verifique se a saída apresenta os componentes internos saudáveis:
+
+```text
+dnskey:         omnipresent
+zone rrsig:     omnipresent
+key rrsig:      omnipresent
+```
+
+Também confirme que a chave esperada está publicada, assinando o conjunto DNSKEY e assinando a zona. Durante um rollover podem aparecer várias chaves; compare o DS com a KSK/CSK correta, não apenas com o primeiro número exibido.
+
+#### 11.9.2) Confirmar o DS externamente
+
+Consulte um resolvedor recursivo que faça validação DNSSEC:
+
+```bash
+dig @1.1.1.1 exemplo.com.br DS +short
+```
+
+> O endereço `1.1.1.1` é apenas um exemplo de resolver DNSSEC validador externo. Você pode usar seu próprio resolver validante, como um Unbound, mas, para uma auditoria mais independente, repita o teste com pelo menos um resolver externo além do resolver próprio.
+
+No registro DS, o primeiro campo numérico depois de `DS` é o Key Tag. Ele precisa corresponder ao Key Tag da KSK/CSK exibida por:
+
+```bash
+sudo rndc dnssec -status exemplo.com.br
+```
+
+Não compare apenas o Key Tag. Confira também o algoritmo, o tipo de digest e o digest completo com a saída gerada no passo 11.7. O Key Tag é apenas um identificador curto da chave e, sozinho, não comprova que todo o registro DS publicado é o correto.
+
+Em seguida, valide a cadeia completa:
+
+```bash
+dig @1.1.1.1 exemplo.com.br SOA +dnssec +comments
+```
+
+Uma resposta saudável deve conter:
+
+```text
+status: NOERROR
+flags: qr rd ra ad
+```
+
+A flag `ad` significa **Authenticated Data**. Ela indica que o resolvedor conseguiu validar a cadeia DNSSEC até a zona consultada.
+
+> A flag `ad` deve ser procurada na resposta de um **resolvedor recursivo validador**. Uma consulta feita diretamente ao servidor autoritativo não comprova a validação ponta a ponta.
+
+Não prossiga se:
+
+- não houver DS no pai;
+- o Key Tag estiver diferente;
+- a consulta retornar `SERVFAIL`;
+- a resposta não apresentar `ad` em um resolvedor que normalmente valida DNSSEC;
+- houver dúvida sobre qual KSK/CSK está em uso.
+
+#### 11.9.3) Informar ao KASP que o DS foi publicado
+
+Somente depois da validação externa, execute:
+
+```bash
+sudo rndc dnssec -checkds -key KEYTAG published exemplo.com.br
+```
+
+`KEYTAG` é um placeholder. Substitua pelo Key Tag confirmado nos passos anteriores.
+
+Se houver mais de uma KSK/CSK com o mesmo Key Tag e algoritmos diferentes, use também `-alg` para indicar a chave correta:
+
+```bash
+sudo rndc dnssec -checkds -key KEYTAG -alg ALGORITMO published exemplo.com.br
+```
+
+`ALGORITMO` também é um placeholder e deve corresponder ao algoritmo da chave e do DS que foram conferidos externamente.
+
+Esse comando:
+
+- não publica o DS;
+- não altera o Registro.br;
+- não modifica a zona pai;
+- não corrige um DS incorreto;
+- apenas informa ao estado interno do KASP/BIND que o operador confirmou a publicação daquele DS.
+
+#### 11.9.4) Aguardar a transição para omnipresent
+
+Logo depois do `-checkds`, é normal o estado continuar:
+
+```text
+ds:             rumoured
+```
+
+O BIND registra o momento da confirmação e aguarda os temporizadores calculados a partir da `dnssec-policy`, incluindo TTL e margem de propagação. Não existe um tempo único que sirva para todas as zonas.
+
+Acompanhe periodicamente:
+
+```bash
+sudo rndc dnssec -status exemplo.com.br
+```
+
+Depois do período necessário, o estado esperado para a chave em uso é:
+
+```text
+goal:           omnipresent
+dnskey:         omnipresent
+ds:             omnipresent
+zone rrsig:     omnipresent
+key rrsig:      omnipresent
+```
+
+#### 11.9.5) Significado dos estados do KASP
+
+- `hidden`: o registro não está publicado e não deve existir em caches.
+- `rumoured`: o registro foi publicado ou confirmado, mas ainda pode não ter chegado a todos os caches.
+- `omnipresent`: já passou tempo suficiente para o KASP considerá-lo amplamente disponível.
+- `unretentive`: o registro foi retirado, mas ainda pode permanecer em caches até o TTL e a margem de propagação expirarem.
+
+Esses estados descrevem a segurança da transição ao longo do tempo. `rumoured` não significa necessariamente falha, e `omnipresent` não significa que o BIND publicou o DS no pai.
+
+#### 11.9.6) Exemplos para as zonas reversas
+
+DNSSEC não é configurado individualmente para cada IP. Quem recebe assinatura e DS é a **zona reversa** que contém os registros PTR.
+
+Reverso IPv4 do bloco de documentação `203.0.113.0/24`:
+
+```bash
+sudo rndc dnssec -status 113.0.203.in-addr.arpa
+dig @1.1.1.1 113.0.203.in-addr.arpa DS +short
+dig @1.1.1.1 113.0.203.in-addr.arpa SOA +dnssec +comments
+sudo rndc dnssec -checkds -key KEYTAG_IPV4 published 113.0.203.in-addr.arpa
+```
+
+Reverso IPv6 do prefixo de documentação `2001:db8:abcd::/48`:
+
+```bash
+sudo rndc dnssec -status d.c.b.a.8.b.d.0.1.0.0.2.ip6.arpa
+dig @1.1.1.1 d.c.b.a.8.b.d.0.1.0.0.2.ip6.arpa DS +short
+dig @1.1.1.1 d.c.b.a.8.b.d.0.1.0.0.2.ip6.arpa SOA +dnssec +comments
+sudo rndc dnssec -checkds -key KEYTAG_IPV6 published d.c.b.a.8.b.d.0.1.0.0.2.ip6.arpa
+```
+
+`KEYTAG_IPV4` e `KEYTAG_IPV6` são placeholders. Cada zona possui seu próprio estado e pode usar outro Key Tag.
+
+#### 11.9.7) Alertas sobre published e withdrawn
+
+> **Nunca execute `rndc dnssec -checkds ... published` sem verificar externamente que o DS correto está realmente publicado no pai.**
+
+Marcar incorretamente um DS como publicado faz o KASP tomar decisões com base em uma informação que não corresponde à delegação real. Isso pode comprometer a coordenação de um futuro rollover de KSK/CSK.
+
+Também não use:
+
+```bash
+sudo rndc dnssec -checkds -key KEYTAG withdrawn ZONA
+```
+
+como se fosse um rollback simples. `withdrawn` declara que o DS daquela chave foi realmente removido da zona pai. Só use depois de verificar externamente que essa remoção aconteceu.
+
+Se `published` foi informado por engano, não tente compensar imediatamente com `withdrawn`. Interrompa qualquer rollover manual, confira o DS no pai e em resolvedores validadores, registre a saída de `rndc dnssec -status` e só então aplique uma ação que represente a realidade externa. Não existe um comando genérico de rollback seguro para todos os estados do KASP.
+
 ---
 
 <a id="12"></a>
@@ -1563,17 +1756,27 @@ dig @203.0.113.10 -x 2001:db8:abcd::10 +noall +answer
 No ns1:
 
 ```bash
+sudo rndc dnssec -status exemplo.com.br
 dig @127.0.0.1 exemplo.com.br DNSKEY +noall +answer
 dig @127.0.0.1 exemplo.com.br A +dnssec +noall +answer
 ```
 
-Depois de publicar DS no Registro.br (e aguardar propagação), teste com um validador:
+Depois de publicar o DS e executar o procedimento do passo 11.9, confira com um resolvedor validador:
 
 ```bash
-dig @1.1.1.1 exemplo.com.br A +dnssec +multi
+dig @1.1.1.1 exemplo.com.br DS +short
+dig @1.1.1.1 exemplo.com.br SOA +dnssec +comments
 ```
 
 Use DNSViz para diagnóstico visual.
+
+Checklist DNSSEC:
+
+- [ ] `rndc dnssec -status` mostra DNSKEY e RRSIG saudáveis.
+- [ ] O DS publicado no pai corresponde ao Key Tag, algoritmo, tipo de digest e digest gerados para a KSK/CSK atual.
+- [ ] A resolução pelo validador retorna `status: NOERROR` e flag `ad`.
+- [ ] O estado `ds:` mostrado por `rndc dnssec -status` chegou a `omnipresent`.
+- [ ] Para reversos assinados, cada zona `in-addr.arpa` ou `ip6.arpa` foi validada separadamente.
 
 ### 14.4) Fail2Ban
 
@@ -1897,6 +2100,9 @@ Depois que tudo estiver estável (autoridade + transferência + serial correto):
 - `$GENERATE` (BIND primary file extension): https://bind9.readthedocs.io/en/v9.18.14/chapter3.html#bind-primary-file-extension-the-generate-directive
 - DNSSEC Guide (dnssec-policy): https://bind9.readthedocs.io/en/stable/dnssec-guide.html
 - DNSSEC policy (ISC KB): https://kb.isc.org/docs/dnssec-key-and-signing-policy
+- DNSSEC Key States (ISC KB): https://kb.isc.org/docs/dnssec-key-states
+- `rndc dnssec -checkds` (manual oficial): https://bind9.readthedocs.io/en/stable/manpages.html
+- Coordenação do DS com KASP (BIND 9.20): https://bind9.readthedocs.io/en/v9.20.11/chapter5.html
 - Response Rate Limiting (RRL): https://kb.isc.org/docs/aa-01148
 - Usando RRL (inclui modo “log-only”): https://kb.isc.org/docs/aa-00994
 - DoH no BIND (ISC blog): https://www.isc.org/blogs/doh-talkdns/
