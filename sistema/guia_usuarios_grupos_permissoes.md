@@ -1,7 +1,7 @@
 # Guia Prático: Usuários, Grupos e Permissões no Linux
 
 *Criado em: 22 de dezembro de 2025*  
-*Última atualização em: 19 de maio de 2026*
+*Última atualização em: 5 de setembro de 2026*
 
 Usuário, grupo e permissão parecem assunto básico, mas é justamente aí que muita manutenção de servidor começa a dar problema: acesso demais, acesso de menos, usuário de serviço com shell, pasta compartilhada com grupo errado ou `sudo` liberado além do necessário.
 
@@ -291,9 +291,20 @@ id joao
 sudo -l -U joao
 ```
 
+> [!IMPORTANT]
+> Pertencer ao grupo `sudo` não garante, por si só, que o usuário possa executar comandos com `sudo`.
+>
+> O arquivo `/etc/sudoers` precisa possuir uma regra que conceda privilégios ao grupo. Em uma instalação Debian/Ubuntu padrão, normalmente existe uma regra semelhante a:
+>
+> ```text
+> %sudo ALL=(ALL:ALL) ALL
+> ```
+>
+> Se `id joao` mostrar o usuário no grupo `sudo`, mas `sudo -l -U joao` informar que ele não possui permissão, verifique a política efetiva do `sudoers` antes de adicionar novamente o usuário ao grupo.
+
 ### Editar permissões específicas com `visudo`
 
-Evite editar `/etc/sudoers` diretamente. Para regras locais, prefira um arquivo em `/etc/sudoers.d/` usando `visudo`, porque ele valida a sintaxe antes de salvar.
+Evite editar `/etc/sudoers` diretamente. Para regras locais, prefira um arquivo em `/etc/sudoers.d/` usando `visudo`, desde que o `/etc/sudoers` esteja configurado para incluir esse diretório, porque o `visudo` valida a sintaxe antes de salvar.
 
 Exemplo: permitir que `joao` reinicie o Nginx sem senha.
 
@@ -599,13 +610,138 @@ Também pode haver bloqueio por AppArmor ou SELinux, dependendo da distribuiçã
 
 ### Usuário não consegue `sudo`
 
+Primeiro confirme se o usuário realmente pertence ao grupo administrativo:
+
 ```bash
 id nome_usuario
+getent group sudo
+```
+
+Se o usuário acabou de ser adicionado ao grupo `sudo`, faça logout completo e login novamente antes de testar. A associação a grupos suplementares é aplicada na criação da sessão.
+
+Depois consulte a política efetiva do `sudo`:
+
+```bash
 sudo -l -U nome_usuario
+```
+
+Se o usuário aparece no grupo `sudo`, mas o comando acima informa que ele não possui permissão, não repita `usermod -aG sudo` sem investigar. O problema pode estar no `/etc/sudoers`.
+
+Valide primeiro a sintaxe:
+
+```bash
 sudo visudo -c
 ```
 
-Se o usuário acabou de entrar no grupo `sudo`, ele precisa sair e entrar novamente.
+> [!NOTE]
+> `visudo -c` retornar `análise OK` significa apenas que a sintaxe está válida. Isso não significa que exista uma regra autorizando o usuário ou o grupo `sudo`.
+
+Confira se existe uma regra ativa para o grupo `sudo`:
+
+```bash
+grep -nE '^[[:space:]]*%sudo[[:space:]]' /etc/sudoers
+```
+
+Em uma configuração Debian/Ubuntu padrão, normalmente existe uma regra semelhante a:
+
+```text
+%sudo ALL=(ALL:ALL) ALL
+```
+
+Confira também se o diretório `/etc/sudoers.d/` é incluído pela configuração principal:
+
+```bash
+grep -nE '^[[:space:]]*([@#]include(dir)?)[[:space:]]+' /etc/sudoers
+```
+
+E veja as regras adicionais existentes:
+
+```bash
+ls -la /etc/sudoers.d/
+```
+
+Não presuma que criar um arquivo em `/etc/sudoers.d/` terá efeito se o arquivo principal não incluir esse diretório.
+
+Se necessário, visualize o arquivo principal com numeração de linhas:
+
+```bash
+sudo nl -ba /etc/sudoers
+```
+
+Em máquinas instaladas por fabricantes, appliances ou aplicações de terceiros, o `/etc/sudoers` pode ter sido personalizado. Não restaure regras padrão automaticamente sem entender o motivo da alteração.
+
+Para verificar se o arquivo de configuração do pacote Debian foi alterado localmente:
+
+```bash
+dpkg-query -W -f='${Conffiles}\n' sudo
+md5sum /etc/sudoers
+```
+
+O `dpkg-query` mostra, entre outras informações, o hash conhecido do arquivo de configuração instalado pelo pacote. Se ele for diferente do hash atual, isso é um indício de alteração local.
+
+#### Conceder privilégio somente a um usuário
+
+Quando a intenção for autorizar apenas uma conta específica, pode ser mais seguro criar uma regra individual em vez de conceder privilégio a todos os integrantes do grupo `sudo`.
+
+Se `/etc/sudoers.d/` estiver incluído pela configuração:
+
+```bash
+sudo visudo -f /etc/sudoers.d/90-joao
+```
+
+Conteúdo:
+
+```text
+joao ALL=(ALL:ALL) ALL
+```
+
+Valide:
+
+```bash
+sudo visudo -c
+sudo -l -U joao
+```
+
+Teste em outra sessão, mantendo o acesso administrativo atual aberto até confirmar que tudo funciona:
+
+```bash
+sudo -k
+sudo whoami
+```
+
+Resultado esperado:
+
+```text
+root
+```
+
+> [!CAUTION]
+> Nunca feche a única sessão `root` ou administrativa antes de validar uma alteração no `sudoers`. Um erro pode deixar o sistema sem uma forma simples de elevação de privilégio.
+
+#### Rollback
+
+Se a regra individual foi criada em `/etc/sudoers.d/`:
+
+```bash
+sudo rm /etc/sudoers.d/90-joao
+sudo visudo -c
+```
+
+Se foi necessário alterar diretamente `/etc/sudoers`, faça backup antes da alteração e use obrigatoriamente `visudo`.
+
+Exemplo:
+
+```bash
+sudo cp -a /etc/sudoers /etc/sudoers.bak
+sudo visudo
+```
+
+Para restaurar:
+
+```bash
+sudo cp -a /etc/sudoers.bak /etc/sudoers
+sudo visudo -c
+```
 
 ### Novo grupo não aparece na sessão atual
 
