@@ -86,6 +86,15 @@ Você vai encontrar procedimentos de instalação, configuração, hardening, re
 
 ---
 
+### Proxmox VE
+
+| Título | Descrição |
+|------|-----------|
+| [Instalação do Proxmox VE com ZFS mirror](proxmox_ve/guia_instalacao_proxmox_zfs_mirror.md) | Preparação dos discos, instalação do sistema em um mirror ZFS e conferência do primeiro boot. |
+| [Hardening do Proxmox VE sem perder o acesso](proxmox_ve/guia_hardening_proxmox_ve.md) | Proteção da interface web, do SSH e do firewall, com acesso de emergência e verificações após cada etapa. |
+
+---
+
 ### Recuperação de sistema
 
 | Título | Descrição |
